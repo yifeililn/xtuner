@@ -978,103 +978,141 @@ class TrainingWorker(SingleAcceleratorWorker):
         if self.rollout_url is None:
             self.logger.error(f"rank {self.rank} url in None, cannot update weights and skip")
             return
-        if self.rollout_cfg_info["backend"] == "pytorch":
-            # TODO(chenchiyu): remove lmdeploy related code
-            from lmdeploy.utils import serialize_state_dict
 
-            try:
-                from lmdeploy.utils import FlattenedTensorBucket
+        import os
+        if os.environ.get("XTUNER_USE_VLLM") == "1":  
+            def serialize_state_dict(state_dict: dict) -> str:
+                import base64
+                from io import BytesIO
+                from multiprocessing.reduction import ForkingPickler
 
-                use_flattened_tensor_bucket = True
-            except Exception:
-                use_flattened_tensor_bucket = False
-
-            if self.rollout_cfg_info["backend"] == "pytorch" and self.rollout_cfg_info["tp"] > 1:
-                serialized_data = [None] * self.rollout_cfg_info["tp"]
-                if use_flattened_tensor_bucket:
-                    flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=list(state_dict.items()))
-                    metadata = flattened_tensor_bucket.get_metadata()
-                    flattened_tensor_data = {
-                        "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-                        "metadata": metadata,
-                    }
-                    tp_serialized_data = serialize_state_dict(flattened_tensor_data)
-                else:
-                    tp_serialized_data = serialize_state_dict(state_dict)
-                dist.gather_object(
-                    tp_serialized_data,
-                    serialized_data if dist.get_rank() == head_rank else None,
-                    dst=head_rank,
-                    group=cpu_group,
+                from torch.multiprocessing.reductions import reduce_tensor
+                # assert all(v.device.type == 'cuda' for v in state_dict.values())
+                data = [(k, reduce_tensor(v)) for k, v in state_dict.items()]
+                buf = BytesIO()
+                ForkingPickler(buf).dump(data)
+                buf.seek(0)
+                return base64.b64encode(buf.read()).decode('utf-8')   
+             
+            serialized_data = [None] * self.rollout_cfg_info["tp"]
+            dist.gather_object(
+                serialize_state_dict(state_dict),
+                #dist.get_rank(),
+                serialized_data if dist.get_rank() == head_rank else None,
+                dst=head_rank,
+                group=cpu_group,
+            )
+            if dist.get_rank() == head_rank:
+                headers = {
+                    "Content-Type": "application/json",
+                }
+                data = dict(serialized_named_tensors=serialized_data, finished=finished)
+                response = requests.post(
+                    f"{self.rollout_url}/{self.endpoints['update_weights']}", headers=headers, json=data
                 )
-            elif self.rollout_cfg_info["backend"] == "pytorch":
-                if use_flattened_tensor_bucket:
-                    flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=list(state_dict.items()))
-                    metadata = flattened_tensor_bucket.get_metadata()
-                    flattened_tensor_data = {
-                        "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-                        "metadata": metadata,
-                    }
-                    serialized_data = serialize_state_dict(flattened_tensor_data)
-                else:
-                    serialized_data = serialize_state_dict(state_dict)
-            else:
-                # for turbomind backend, only head_rank should serialize data
-                serialized_data = serialize_state_dict(state_dict) if dist.get_rank() == head_rank else None
+                assert response.status_code == 200, f"response.status_code = {response.status_code}"
+
+            if finished:
+                dist.barrier(group=cpu_group)
+            return
         else:
-            # sglang
-            from sglang.srt.utils import MultiprocessingSerializer
-            from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+            if self.rollout_cfg_info["backend"] == "pytorch":
+                # TODO(chenchiyu): remove lmdeploy related code
+                from lmdeploy.utils import serialize_state_dict
 
-            try:
-                from sglang.srt.model_executor.model_runner import FlattenedTensorBucket
+                try:
+                    from lmdeploy.utils import FlattenedTensorBucket
 
-                use_flattened_tensor_bucket = True
-            except Exception:
-                use_flattened_tensor_bucket = False
+                    use_flattened_tensor_bucket = True
+                except Exception:
+                    use_flattened_tensor_bucket = False
 
-            # NOTE: xtuner目前去掉sglang的patch也不会出问题，但为了保险起见，还是保留patch逻辑，并且在update_weights结束后unpatch
-            monkey_patch_torch_reductions()
-            state_dict = state_dict.items()
-            if self.rollout_cfg_info["tp"] == 1:
-                if use_flattened_tensor_bucket:
-                    flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=state_dict)
-                    metadata = flattened_tensor_bucket.get_metadata()
-
-                    flattened_tensor_data = {
-                        "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-                        "metadata": metadata,
-                    }
-                    serialized_data = MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True)
+                if self.rollout_cfg_info["backend"] == "pytorch" and self.rollout_cfg_info["tp"] > 1:
+                    serialized_data = [None] * self.rollout_cfg_info["tp"]
+                    if use_flattened_tensor_bucket:
+                        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=list(state_dict.items()))
+                        metadata = flattened_tensor_bucket.get_metadata()
+                        flattened_tensor_data = {
+                            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                            "metadata": metadata,
+                        }
+                        tp_serialized_data = serialize_state_dict(flattened_tensor_data)
+                    else:
+                        tp_serialized_data = serialize_state_dict(state_dict)
+                    dist.gather_object(
+                        tp_serialized_data,
+                        serialized_data if dist.get_rank() == head_rank else None,
+                        dst=head_rank,
+                        group=cpu_group,
+                    )
+                elif self.rollout_cfg_info["backend"] == "pytorch":
+                    if use_flattened_tensor_bucket:
+                        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=list(state_dict.items()))
+                        metadata = flattened_tensor_bucket.get_metadata()
+                        flattened_tensor_data = {
+                            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                            "metadata": metadata,
+                        }
+                        serialized_data = serialize_state_dict(flattened_tensor_data)
+                    else:
+                        serialized_data = serialize_state_dict(state_dict)
                 else:
-                    serialized_data = MultiprocessingSerializer.serialize(state_dict, output_str=True)
-
-                serialized_data = [serialized_data]
+                    # for turbomind backend, only head_rank should serialize data
+                    serialized_data = serialize_state_dict(state_dict) if dist.get_rank() == head_rank else None
             else:
-                serialized_data = [None] * self.rollout_cfg_info["tp"]
-                if use_flattened_tensor_bucket:
-                    flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=state_dict)
-                    metadata = flattened_tensor_bucket.get_metadata()
+                # sglang
+                from sglang.srt.utils import MultiprocessingSerializer
+                from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
-                    flattened_tensor_data = {
-                        "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-                        "metadata": metadata,
-                    }
-                    tp_serialized_data = MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True)
-                    dist.gather_object(
-                        tp_serialized_data,
-                        serialized_data if dist.get_rank() == head_rank else None,
-                        dst=head_rank,
-                        group=cpu_group,
-                    )
+                try:
+                    from sglang.srt.model_executor.model_runner import FlattenedTensorBucket
+
+                    use_flattened_tensor_bucket = True
+                except Exception:
+                    use_flattened_tensor_bucket = False
+
+                # NOTE: xtuner目前去掉sglang的patch也不会出问题，但为了保险起见，还是保留patch逻辑，并且在update_weights结束后unpatch
+                monkey_patch_torch_reductions()
+                state_dict = state_dict.items()
+                if self.rollout_cfg_info["tp"] == 1:
+                    if use_flattened_tensor_bucket:
+                        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=state_dict)
+                        metadata = flattened_tensor_bucket.get_metadata()
+
+                        flattened_tensor_data = {
+                            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                            "metadata": metadata,
+                        }
+                        serialized_data = MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True)
+                    else:
+                        serialized_data = MultiprocessingSerializer.serialize(state_dict, output_str=True)
+
+                    serialized_data = [serialized_data]
                 else:
-                    tp_serialized_data = MultiprocessingSerializer.serialize(state_dict, output_str=True)
-                    dist.gather_object(
-                        tp_serialized_data,
-                        serialized_data if dist.get_rank() == head_rank else None,
-                        dst=head_rank,
-                        group=cpu_group,
-                    )
+                    serialized_data = [None] * self.rollout_cfg_info["tp"]
+                    if use_flattened_tensor_bucket:
+                        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=state_dict)
+                        metadata = flattened_tensor_bucket.get_metadata()
+
+                        flattened_tensor_data = {
+                            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                            "metadata": metadata,
+                        }
+                        tp_serialized_data = MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True)
+                        dist.gather_object(
+                            tp_serialized_data,
+                            serialized_data if dist.get_rank() == head_rank else None,
+                            dst=head_rank,
+                            group=cpu_group,
+                        )
+                    else:
+                        tp_serialized_data = MultiprocessingSerializer.serialize(state_dict, output_str=True)
+                        dist.gather_object(
+                            tp_serialized_data,
+                            serialized_data if dist.get_rank() == head_rank else None,
+                            dst=head_rank,
+                            group=cpu_group,
+                        )
 
         if dist.get_rank() == head_rank:
             headers = {
